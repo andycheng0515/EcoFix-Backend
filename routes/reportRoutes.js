@@ -4,15 +4,23 @@ const router = express.Router();
 
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
 
 const db = require("../config/firebase");
 const verifyToken = require("../middleware/verifyToken");
 const uploadImage = require("../middleware/uploadImage");
 
+const imageStorage = require("../services/imageStorage");
+
 const { FieldValue } = require("firebase-admin/firestore");
 
 const uploadsDir = path.join(__dirname, "..", "uploads");
+
+const mimeTypes = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp"
+};
 
 // Convert Firestore document into API JSON
 function formatReport(doc) {
@@ -50,6 +58,32 @@ function receiveImage(req, res, next) {
         : "Invalid image upload"
     });
   });
+}
+
+// Validate Cloudinary image ID
+function isValidCloudImageId(publicId) {
+  return (
+    typeof publicId === "string" &&
+    /^ecofix_reports\/[0-9a-f-]{36}$/.test(publicId)
+  );
+}
+
+// Safely delete an unused Cloudinary image
+async function cleanupCloudImage(publicId) {
+  if (!isValidCloudImageId(publicId)) return;
+
+  try {
+    const result = await imageStorage.deleteImage(publicId);
+
+    if (
+      result.result !== "ok" &&
+      result.result !== "not found"
+    ) {
+      console.warn("Image cleanup required:", publicId);
+    }
+  } catch (error) {
+    console.warn("Image cleanup failed:", publicId);
+  }
 }
 
 // ==========================================
@@ -164,7 +198,7 @@ router.get("/my", verifyToken, async (req, res) => {
 
 // ==========================================
 // POST /api/reports/:id/image
-// Upload image for an existing report
+// Upload image to Cloudinary
 // ==========================================
 
 router.post(
@@ -172,10 +206,15 @@ router.post(
   verifyToken,
   receiveImage,
   async (req, res) => {
+    let uploadedImage = null;
+
     try {
       const reportId = req.params.id;
 
-      const reportRef = db.collection("reports").doc(reportId);
+      const reportRef = db
+        .collection("reports")
+        .doc(reportId);
+
       const reportDoc = await reportRef.get();
 
       // Report must exist and belong to user
@@ -199,62 +238,100 @@ router.post(
       // Detect actual file format
       const { fileTypeFromBuffer } = await import("file-type");
 
-      const detected = await fileTypeFromBuffer(req.file.buffer);
+      const detected = await fileTypeFromBuffer(
+        req.file.buffer
+      );
 
-      const extensions = {
-        "image/jpeg": "jpg",
-        "image/png": "png",
-        "image/webp": "webp"
-      };
+      const allowedTypes = [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+      ];
 
-      const extension = detected
-        ? extensions[detected.mime]
-        : null;
-
-      if (!extension) {
+      if (
+        !detected ||
+        !allowedTypes.includes(detected.mime)
+      ) {
         return res.status(400).json({
           success: false,
           message: "Unsupported image format"
         });
       }
 
-      // Generate safe unique filename
-      const fileName = `${randomUUID()}.${extension}`;
-      const filePath = path.join(uploadsDir, fileName);
+      // Upload protected image to Cloudinary
+      uploadedImage = await imageStorage.uploadImage(
+        req.file.buffer
+      );
 
-      await fs.mkdir(uploadsDir, { recursive: true });
-      await fs.writeFile(filePath, req.file.buffer, {
-        flag: "wx"
-      });
+      const publicId = uploadedImage.publicId;
+      const format = uploadedImage.format;
+
+      if (
+        !isValidCloudImageId(publicId) ||
+        !Object.hasOwn(mimeTypes, format)
+      ) {
+        await cleanupCloudImage(publicId);
+        uploadedImage = null;
+
+        throw new Error("Invalid Cloudinary image metadata");
+      }
 
       const imageUrl = `/api/reports/${reportId}/image`;
 
-      // Save image information in Firestore
-      try {
-        await reportRef.update({
-          imageFile: fileName,
-          imageMime: detected.mime,
-          imageUrl,
-          updatedAt: FieldValue.serverTimestamp()
+      // Update image metadata using a Firestore transaction
+      const updateResult = await db.runTransaction(
+        async (transaction) => {
+          const latestDoc = await transaction.get(reportRef);
+
+          // Check ownership again before updating
+          if (
+            !latestDoc.exists ||
+            latestDoc.data().userId !== req.user.uid
+          ) {
+            return null;
+          }
+
+          const previousData = latestDoc.data();
+
+          transaction.update(reportRef, {
+            imageStorage: "cloudinary",
+            imagePublicId: publicId,
+            imageFormat: format,
+            imageMime: mimeTypes[format],
+            imageUrl,
+            imageFile: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp()
+          });
+
+          return {
+            previousPublicId:
+              previousData.imagePublicId ?? null
+          };
+        }
+      );
+
+      // Report was removed or ownership changed
+      if (!updateResult) {
+        await cleanupCloudImage(publicId);
+
+        return res.status(404).json({
+          success: false,
+          message: "Report not found"
         });
-      } catch (error) {
-        // Remove new file if Firestore update fails
-        await fs.unlink(filePath).catch(() => {});
-        throw error;
       }
 
-      // Clean up previous image after replacement
-      const previousFile = reportDoc.data().imageFile;
+      // Remove previous Cloudinary image after replacement
+      const previousPublicId =
+        updateResult.previousPublicId;
 
       if (
-        previousFile &&
-        /^[0-9a-f-]{36}\.(jpg|png|webp)$/.test(previousFile) &&
-        previousFile !== fileName
+        previousPublicId &&
+        previousPublicId !== publicId
       ) {
-        await fs.unlink(
-          path.join(uploadsDir, previousFile)
-        ).catch(() => {});
+        await cleanupCloudImage(previousPublicId);
       }
+
+      // Keep old local files as migration backups
 
       return res.status(200).json({
         success: true,
@@ -264,7 +341,19 @@ router.post(
       });
 
     } catch (error) {
-      console.error("Upload image error:", error);
+      console.error(
+        "Upload image error:",
+        error.http_code || error.code || "unknown"
+      );
+
+      // Keep the uploaded image if the database result
+      // is uncertain, to avoid deleting a referenced image
+      if (uploadedImage) {
+        console.warn(
+          "Check uploaded image metadata:",
+          uploadedImage.publicId
+        );
+      }
 
       return res.status(500).json({
         success: false,
@@ -276,7 +365,7 @@ router.post(
 
 // ==========================================
 // GET /api/reports/:id/image
-// Read an image with authentication
+// Read protected cloud or legacy local image
 // ==========================================
 
 router.get("/:id/image", verifyToken, async (req, res) => {
@@ -286,6 +375,7 @@ router.get("/:id/image", verifyToken, async (req, res) => {
       .doc(req.params.id)
       .get();
 
+    // Verify report ownership
     if (
       !reportDoc.exists ||
       reportDoc.data().userId !== req.user.uid
@@ -297,50 +387,92 @@ router.get("/:id/image", verifyToken, async (req, res) => {
     }
 
     const data = reportDoc.data();
-    const fileName = data.imageFile;
 
-    if (
-      typeof fileName !== "string" ||
-      !/^[0-9a-f-]{36}\.(jpg|png|webp)$/.test(fileName)
-    ) {
+    let imageBuffer;
+    let imageMime;
+
+    // ======================================
+    // Cloudinary image
+    // ======================================
+
+    if (data.imageStorage === "cloudinary") {
+      const publicId = data.imagePublicId;
+      const format = data.imageFormat;
+
+      if (
+        !isValidCloudImageId(publicId) ||
+        !Object.hasOwn(mimeTypes, format)
+      ) {
+        return res.status(404).json({
+          success: false,
+          message: "Report image not found"
+        });
+      }
+
+      imageBuffer = await imageStorage.getImage(
+        publicId,
+        format
+      );
+
+      imageMime = mimeTypes[format];
+
+    } else {
+
+      // ====================================
+      // Legacy local image
+      // ====================================
+
+      const fileName = data.imageFile;
+
+      if (
+        typeof fileName !== "string" ||
+        !/^[0-9a-f-]{36}\.(jpg|png|webp)$/.test(fileName)
+      ) {
+        return res.status(404).json({
+          success: false,
+          message: "Report image not found"
+        });
+      }
+
+      const filePath = path.join(uploadsDir, fileName);
+
+      try {
+        imageBuffer = await fs.readFile(filePath);
+      } catch (error) {
+        if (error.code === "ENOENT") {
+          return res.status(404).json({
+            success: false,
+            message: "Report image not found"
+          });
+        }
+
+        throw error;
+      }
+
+      const extension = path.extname(fileName).slice(1);
+
+      imageMime = mimeTypes[extension];
+    }
+
+    if (!imageBuffer || !imageBuffer.length) {
       return res.status(404).json({
         success: false,
         message: "Report image not found"
       });
     }
 
-    const filePath = path.join(uploadsDir, fileName);
-
-    let imageBuffer;
-
-    try {
-      imageBuffer = await fs.readFile(filePath);
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        return res.status(404).json({
-          success: false,
-          message: "Report image not found"
-        });
-      }
-      throw error;
-    }
-
-    const mimeTypes = {
-      jpg: "image/jpeg",
-      png: "image/png",
-      webp: "image/webp"
-    };
-
-    const extension = path.extname(fileName).slice(1);
-
-    res.set("Content-Type", mimeTypes[extension]);
+    // Secure image response
+    res.set("Content-Type", imageMime);
     res.set("Cache-Control", "private, no-store");
     res.set("X-Content-Type-Options", "nosniff");
 
     return res.status(200).send(imageBuffer);
 
   } catch (error) {
-    console.error("Get image error:", error);
+    console.error(
+      "Get image error:",
+      error.http_code || error.code || "unknown"
+    );
 
     return res.status(500).json({
       success: false,
