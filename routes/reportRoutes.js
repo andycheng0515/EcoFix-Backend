@@ -1,5 +1,4 @@
 const express = require("express");
-const router = expresconst express = require("express");
 const router = express.Router();
 
 const fs = require("node:fs/promises");
