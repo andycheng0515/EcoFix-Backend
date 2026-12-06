@@ -1,4 +1,3 @@
-
 const express = require("express");
 const router = express.Router();
 
@@ -22,6 +21,27 @@ const mimeTypes = {
   webp: "image/webp"
 };
 
+// ==========================================
+// Allowed Community Issue Categories
+// ==========================================
+
+const allowedCategories = new Set([
+  "Overflowing Dustbin",
+  "Illegal Dumping",
+  "Blocked Drain",
+  "Water Leakage",
+  "Potholes",
+  "Damaged Streetlights",
+  "Damaged Public Facilities",
+  "Fallen Trees",
+  "Overgrown Vegetation",
+  "Flooding",
+  "Illegal Open Burning",
+  "Water Pollution",
+  "Noise Pollution",
+  "Other Issues"
+]);
+
 // Convert Firestore document into API JSON
 function formatReport(doc) {
   const data = doc.data();
@@ -30,6 +50,7 @@ function formatReport(doc) {
     id: doc.id,
     userId: data.userId,
     category: data.category,
+    customCategory: data.customCategory ?? null,
     description: data.description,
     latitude: data.latitude,
     longitude: data.longitude,
@@ -88,22 +109,23 @@ async function cleanupCloudImage(publicId) {
 
 // ==========================================
 // POST /api/reports
-// Submit environmental issue
+// Submit community issue
 // ==========================================
 
 router.post("/", verifyToken, async (req, res) => {
   try {
     const {
       category,
+      customCategory,
       description,
       latitude,
       longitude
     } = req.body || {};
 
+    // Validate the selected community issue category.
     if (
       typeof category !== "string" ||
-      category.trim().length < 2 ||
-      category.trim().length > 80
+      !allowedCategories.has(category.trim())
     ) {
       return res.status(400).json({
         success: false,
@@ -111,6 +133,43 @@ router.post("/", verifyToken, async (req, res) => {
       });
     }
 
+    const normalizedCategory = category.trim();
+
+    let normalizedCustomCategory = null;
+
+    // ======================================
+    // Validate Other Issues custom name
+    // ======================================
+
+    if (normalizedCategory === "Other Issues") {
+      if (
+        typeof customCategory !== "string" ||
+        customCategory.trim().length < 3 ||
+        customCategory.trim().length > 60 ||
+        /[\x00-\x1F\x7F]/.test(customCategory.trim())
+      ) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Specify the issue using 3 to 60 characters on one line"
+        });
+      }
+
+      normalizedCustomCategory =
+        customCategory.trim();
+
+    } else if (customCategory != null) {
+
+      // Prevent custom issue names from being
+      // attached to standard report categories.
+      return res.status(400).json({
+        success: false,
+        message:
+          "Custom category is only allowed for Other Issues"
+      });
+    }
+
+    // Validate report description.
     if (
       typeof description !== "string" ||
       description.trim().length < 10 ||
@@ -122,6 +181,7 @@ router.post("/", verifyToken, async (req, res) => {
       });
     }
 
+    // Validate GPS coordinates.
     if (
       !Number.isFinite(latitude) ||
       !Number.isFinite(longitude) ||
@@ -136,9 +196,11 @@ router.post("/", verifyToken, async (req, res) => {
       });
     }
 
+    // Create the report in Firestore.
     const reportRef = await db.collection("reports").add({
       userId: req.user.uid,
-      category: category.trim(),
+      category: normalizedCategory,
+      customCategory: normalizedCustomCategory,
       description: description.trim(),
       latitude,
       longitude,
