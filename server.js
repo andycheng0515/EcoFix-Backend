@@ -1,4 +1,3 @@
-
 const express = require("express");
 require("dotenv").config();
 
@@ -6,10 +5,21 @@ require("dotenv").config();
 // Import Routes
 // ==========================================
 
-const facilityRoutes = require("./routes/facilityRoutes");
-const authRoutes = require("./routes/authRoutes");
-const reportRoutes = require("./routes/reportRoutes");
-const dashboardRoutes = require("./routes/dashboardRoutes");
+const facilityRoutes =
+  require("./routes/facilityRoutes");
+
+const authRoutes =
+  require("./routes/authRoutes");
+
+const reportRoutes =
+  require("./routes/reportRoutes");
+
+const dashboardRoutes =
+  require("./routes/dashboardRoutes");
+
+// NEW: Profile picture routes.
+const profileImageRoutes =
+  require("./routes/profileImageRoutes");
 
 // ==========================================
 // Create Express Application
@@ -17,14 +27,12 @@ const dashboardRoutes = require("./routes/dashboardRoutes");
 
 const app = express();
 
-// Server Port
 const PORT = process.env.PORT || 3000;
 
 // ==========================================
 // Middleware
 // ==========================================
 
-// Parse JSON request bodies
 app.use(express.json());
 
 // ==========================================
@@ -42,25 +50,46 @@ app.get("/api/health", (req, res) => {
 // Facilities API
 // ==========================================
 
-app.use("/api/facilities", facilityRoutes);
+app.use(
+  "/api/facilities",
+  facilityRoutes
+);
+
+// ==========================================
+// Profile Picture API
+// ==========================================
+
+app.use(
+  "/api/auth/profile/image",
+  profileImageRoutes
+);
 
 // ==========================================
 // Authentication API
 // ==========================================
 
-app.use("/api/auth", authRoutes);
+app.use(
+  "/api/auth",
+  authRoutes
+);
 
 // ==========================================
 // Reports API
 // ==========================================
 
-app.use("/api/reports", reportRoutes);
+app.use(
+  "/api/reports",
+  reportRoutes
+);
 
 // ==========================================
 // Dashboard Statistics API
 // ==========================================
 
-app.use("/api/dashboard", dashboardRoutes);
+app.use(
+  "/api/dashboard",
+  dashboardRoutes
+);
 
 // ==========================================
 // Handle Unknown API Routes
@@ -78,5 +107,7 @@ app.use((req, res) => {
 // ==========================================
 
 app.listen(PORT, () => {
-  console.log(`EcoFix Backend running on port ${PORT}`);
+  console.log(
+    `EcoFix Backend running on port ${PORT}`
+  );
 });
