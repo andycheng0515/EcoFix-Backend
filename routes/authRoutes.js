@@ -1,3 +1,4 @@
+
 const express = require("express");
 const router = express.Router();
 
@@ -5,11 +6,16 @@ const db = require("../config/firebase");
 const verifyToken = require("../middleware/verifyToken");
 const { FieldValue } = require("firebase-admin/firestore");
 
+// NEW: Notification Service
+const {
+  NOTIFICATION_TYPES,
+  prepareNotification
+} = require("../services/notificationService");
+
 // ==========================================
 // Profile Validation Helpers
 // ==========================================
 
-// Validate the resident's full name.
 function validName(value) {
   return typeof value === "string" &&
     value.trim().length >= 2 &&
@@ -17,7 +23,6 @@ function validName(value) {
     !/[\x00-\x1F\x7F]/.test(value.trim());
 }
 
-// Validate and normalise an optional phone number.
 function normalizePhone(value) {
   if (value === null) return null;
 
@@ -27,7 +32,6 @@ function normalizePhone(value) {
 
   const phone = value.trim();
 
-  // Empty phone numbers are allowed.
   if (phone === "") return null;
 
   const digits = phone.replace(/[^0-9]/g, "");
@@ -54,7 +58,6 @@ router.post("/profile", verifyToken, async (req, res) => {
     const { name } = req.body || {};
     const { uid, email } = req.user;
 
-    // Validate the user's full name.
     if (!validName(name)) {
       return res.status(400).json({
         success: false,
@@ -63,7 +66,6 @@ router.post("/profile", verifyToken, async (req, res) => {
       });
     }
 
-    // Require an authenticated email address.
     if (!email) {
       return res.status(400).json({
         success: false,
@@ -71,18 +73,50 @@ router.post("/profile", verifyToken, async (req, res) => {
       });
     }
 
-    // Create a profile without overwriting
-    // any existing user information.
-    await db.collection("users").doc(uid).create({
+    // ======================================
+    // Prepare User Profile
+    // ======================================
+
+    const userRef = db
+      .collection("users")
+      .doc(uid);
+
+    // ======================================
+    // NEW: Prepare Welcome Notification
+    // ======================================
+
+    const welcome = prepareNotification({
+      uid,
+      type: NOTIFICATION_TYPES.WELCOME
+    });
+
+    // ======================================
+    // NEW: Atomic Batch Write
+    // ======================================
+
+    // Create the profile and welcome notification
+    // together without overwriting existing data.
+
+    const batch = db.batch();
+
+    batch.create(userRef, {
       name: name.trim(),
       email,
       role: "resident",
-
-      // Phone number is optional.
       phoneNumber: null,
-
       createdAt: FieldValue.serverTimestamp()
     });
+
+    batch.create(
+      welcome.ref,
+      welcome.data
+    );
+
+    await batch.commit();
+
+    // ======================================
+    // Successful Profile Creation
+    // ======================================
 
     return res.status(201).json({
       success: true,
@@ -99,7 +133,9 @@ router.post("/profile", verifyToken, async (req, res) => {
 
   } catch (error) {
 
-    // Prevent existing profiles from being overwritten.
+    // Prevent existing profiles or welcome
+    // notifications from being overwritten.
+
     if (error.code === 6) {
       return res.status(409).json({
         success: false,
@@ -139,6 +175,7 @@ router.get("/me", verifyToken, async (req, res) => {
 
     // Support older profiles that do not
     // contain a phoneNumber field.
+
     const profile = data === null
       ? null
       : {
@@ -179,7 +216,6 @@ router.patch("/profile", verifyToken, async (req, res) => {
   try {
     const body = req.body;
 
-    // Validate the request body.
     if (
       !body ||
       typeof body !== "object" ||
@@ -202,8 +238,9 @@ router.patch("/profile", verifyToken, async (req, res) => {
       "phoneNumber"
     ]);
 
-    // Prevent users from changing protected fields,
-    // including UID, email and account role.
+    // Protect UID, email, role and all other
+    // non-editable profile fields.
+
     if (
       fields.length === 0 ||
       fields.some(field => !allowed.has(field))
@@ -254,14 +291,10 @@ router.patch("/profile", verifyToken, async (req, res) => {
     // Secure Profile Update
     // ======================================
 
-    // Always use the authenticated Firebase UID.
-    // Never accept a user ID from the request body.
     const userRef = db
       .collection("users")
       .doc(req.user.uid);
 
-    // Update only an existing profile.
-    // Preserve role, email and all other fields.
     const updated = await db.runTransaction(
       async transaction => {
         const userDoc = await transaction.get(userRef);
@@ -285,10 +318,6 @@ router.patch("/profile", verifyToken, async (req, res) => {
         message: "User profile not found"
       });
     }
-
-    // ======================================
-    // Successful Profile Update
-    // ======================================
 
     return res.status(200).json({
       success: true,
