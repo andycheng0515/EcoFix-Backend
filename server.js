@@ -1,3 +1,4 @@
+
 const express = require("express");
 require("dotenv").config();
 
@@ -17,9 +18,12 @@ const reportRoutes =
 const dashboardRoutes =
   require("./routes/dashboardRoutes");
 
-// NEW: Profile picture routes.
 const profileImageRoutes =
   require("./routes/profileImageRoutes");
+
+// NEW: Notification routes.
+const notificationRoutes =
+  require("./routes/notificationRoutes");
 
 // ==========================================
 // Create Express Application
@@ -89,6 +93,15 @@ app.use(
 app.use(
   "/api/dashboard",
   dashboardRoutes
+);
+
+// ==========================================
+// Notifications API (NEW)
+// ==========================================
+
+app.use(
+  "/api/notifications",
+  notificationRoutes
 );
 
 // ==========================================
