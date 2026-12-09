@@ -1,3 +1,4 @@
+
 const express = require("express");
 const router = express.Router();
 
@@ -9,6 +10,12 @@ const verifyToken = require("../middleware/verifyToken");
 const uploadImage = require("../middleware/uploadImage");
 
 const imageStorage = require("../services/imageStorage");
+
+// NEW: Notification service.
+const {
+  NOTIFICATION_TYPES,
+  prepareNotification
+} = require("../services/notificationService");
 
 const { FieldValue } = require("firebase-admin/firestore");
 
@@ -211,8 +218,35 @@ router.post("/", verifyToken, async (req, res) => {
       });
     }
 
-    // Create the report in Firestore.
-    const reportRef = await db.collection("reports").add({
+    // ======================================
+    // Generate Report ID
+    // ======================================
+
+    // Reserve a Firestore document ID before
+    // creating the report and its notification.
+    const reportRef = db
+      .collection("reports")
+      .doc();
+
+    // ======================================
+    // NEW: Prepare Report Submitted Notification
+    // ======================================
+
+    const notification = prepareNotification({
+      uid: req.user.uid,
+      type: NOTIFICATION_TYPES.REPORT_SUBMITTED,
+      reportId: reportRef.id
+    });
+
+    // ======================================
+    // NEW: Atomic Report and Notification Write
+    // ======================================
+
+    // Create both documents using a Firestore
+    // batch so neither is partially committed.
+    const batch = db.batch();
+
+    batch.create(reportRef, {
       userId: req.user.uid,
       category: normalizedCategory,
       customCategory: normalizedCustomCategory,
@@ -227,6 +261,19 @@ router.post("/", verifyToken, async (req, res) => {
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp()
     });
+
+    // Save the report submitted notification.
+    batch.create(
+      notification.ref,
+      notification.data
+    );
+
+    // Commit both documents atomically.
+    await batch.commit();
+
+    // ======================================
+    // Successful Report Submission
+    // ======================================
 
     return res.status(201).json({
       success: true,
@@ -338,7 +385,10 @@ router.post(
         });
       }
 
-      // Upload protected image.
+      // ======================================
+      // Upload Protected Cloudinary Image
+      // ======================================
+
       uploadedImage = await imageStorage.uploadImage(
         req.file.buffer
       );
@@ -358,11 +408,27 @@ router.post(
 
       const imageUrl = `/api/reports/${reportId}/image`;
 
-      // Update metadata using a Firestore transaction.
+      // ======================================
+      // NEW: Prepare Photo Uploaded Notification
+      // ======================================
+
+      const notification = prepareNotification({
+        uid: req.user.uid,
+        type: NOTIFICATION_TYPES.PHOTO_UPLOADED,
+        reportId
+      });
+
+      // ======================================
+      // Update Image Metadata and Notification
+      // Using a Firestore Transaction
+      // ======================================
+
       const updateResult = await db.runTransaction(
         async (transaction) => {
           const latestDoc = await transaction.get(reportRef);
 
+          // Verify ownership again inside the
+          // transaction before making changes.
           if (
             !latestDoc.exists ||
             latestDoc.data().userId !== req.user.uid
@@ -370,7 +436,19 @@ router.post(
             return null;
           }
 
+          // ==================================
+          // NEW: Check Existing Notification
+          // ==================================
+
+          // Complete all reads before writing.
+          const notificationDoc =
+            await transaction.get(notification.ref);
+
           const previousData = latestDoc.data();
+
+          // ==================================
+          // Update Report Image Metadata
+          // ==================================
 
           transaction.update(reportRef, {
             imageStorage: "cloudinary",
@@ -382,12 +460,33 @@ router.post(
             updatedAt: FieldValue.serverTimestamp()
           });
 
+          // ==================================
+          // NEW: Prevent Duplicate Notifications
+          // ==================================
+
+          // Create the photo uploaded notification
+          // only if it does not already exist.
+          //
+          // Replacing or uploading a photo again
+          // must not reset the existing notification
+          // timestamp or read status.
+          if (!notificationDoc.exists) {
+            transaction.create(
+              notification.ref,
+              notification.data
+            );
+          }
+
           return {
             previousPublicId:
               previousData.imagePublicId ?? null
           };
         }
       );
+
+      // ======================================
+      // Report No Longer Exists
+      // ======================================
 
       if (!updateResult) {
         await cleanupCloudImage(publicId);
@@ -398,7 +497,10 @@ router.post(
         });
       }
 
-      // Remove the previous Cloudinary image.
+      // ======================================
+      // Remove Previous Cloudinary Image
+      // ======================================
+
       const previousPublicId =
         updateResult.previousPublicId;
 
@@ -408,6 +510,10 @@ router.post(
       ) {
         await cleanupCloudImage(previousPublicId);
       }
+
+      // ======================================
+      // Successful Image Upload
+      // ======================================
 
       return res.status(200).json({
         success: true,
@@ -424,6 +530,9 @@ router.post(
 
       // Preserve the uploaded image if the
       // database update result is uncertain.
+      //
+      // Do not delete the image automatically
+      // because Firestore may already reference it.
       if (uploadedImage) {
         console.warn(
           "Check uploaded image metadata:",
@@ -467,7 +576,10 @@ router.get("/:id/image", verifyToken, async (req, res) => {
     let imageBuffer;
     let imageMime;
 
-    // Cloudinary image.
+    // ======================================
+    // Cloudinary Image
+    // ======================================
+
     if (data.imageStorage === "cloudinary") {
       const publicId = data.imagePublicId;
       const format = data.imageFormat;
@@ -490,7 +602,10 @@ router.get("/:id/image", verifyToken, async (req, res) => {
       imageMime = mimeTypes[format];
 
     } else {
-      // Legacy local image.
+      // ======================================
+      // Legacy Local Image
+      // ======================================
+
       const fileName = data.imageFile;
 
       if (
@@ -523,6 +638,10 @@ router.get("/:id/image", verifyToken, async (req, res) => {
       imageMime = mimeTypes[extension];
     }
 
+    // ======================================
+    // Validate Image Buffer
+    // ======================================
+
     if (!imageBuffer || !imageBuffer.length) {
       return res.status(404).json({
         success: false,
@@ -530,7 +649,10 @@ router.get("/:id/image", verifyToken, async (req, res) => {
       });
     }
 
-    // Secure image response.
+    // ======================================
+    // Secure Image Response
+    // ======================================
+
     res.set("Content-Type", imageMime);
     res.set("Cache-Control", "private, no-store");
     res.set("X-Content-Type-Options", "nosniff");
@@ -562,6 +684,7 @@ router.get("/:id", verifyToken, async (req, res) => {
       .doc(req.params.id)
       .get();
 
+    // Verify report ownership.
     if (
       !reportDoc.exists ||
       reportDoc.data().userId !== req.user.uid
@@ -586,5 +709,9 @@ router.get("/:id", verifyToken, async (req, res) => {
     });
   }
 });
+
+// ==========================================
+// Export Router
+// ==========================================
 
 module.exports = router;
