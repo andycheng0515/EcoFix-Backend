@@ -1,4 +1,3 @@
-
 // ==========================================
 // EcoFix Backend Server
 // ==========================================
@@ -29,6 +28,9 @@ const profileImageRoutes =
 
 const notificationRoutes =
   require("./routes/notificationRoutes");
+
+const pushDeviceRoutes =
+  require("./routes/pushDeviceRoutes");
 
 const adminRoutes =
   require("./routes/adminRoutes");
@@ -219,6 +221,15 @@ app.use(
 app.use(
   "/api/notifications",
   notificationRoutes
+);
+
+// ==========================================
+// Resident Push Device API
+// ==========================================
+
+app.use(
+  "/api/push-devices",
+  pushDeviceRoutes
 );
 
 // ==========================================
